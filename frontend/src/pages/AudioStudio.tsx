@@ -56,6 +56,9 @@ export default function AudioStudio() {
   const currentRole = user.current_role || 'Pro Plan';
 
   const [file, setFile] = useState<File | null>(null);
+  const [isLocalFile, setIsLocalFile] = useState(false);
+  const [splitMode, setSplitMode] = useState(false);
+  const [splitMinutes, setSplitMinutes] = useState(10);
   const [ytUrl, setYtUrl] = useState('');
   const [loading, setLoading] = useState(false);
   const [loadingMsg, setLoadingMsg] = useState('');
@@ -363,6 +366,8 @@ export default function AudioStudio() {
       const { title, buffer } = await api.ytDownload(ytUrl);
       const blob = new Blob([buffer], { type: 'audio/ogg' });
       setFile(new File([blob], `${title}.ogg`));
+      setIsLocalFile(false);
+      setSplitMode(false);
       setAssetName(title);
       await api.addToHistory(title, ytUrl, buffer);
       setHistory(await api.getHistory());
@@ -394,8 +399,23 @@ export default function AudioStudio() {
 
     // Duration limit removed
 
+    const rangeStart = Math.max(0, trim.start || 0);
+    const rangeEnd = Math.min(duration || 0, trim.end || duration || 0);
+    const chunkSeconds = Math.max(60, Math.round((splitMinutes || 1) * 60));
+
+    // Precompute split parts (used only when splitMode && isLocalFile)
+    const parts: { start: number; end: number }[] = [];
+    if (splitMode && isLocalFile && rangeEnd > rangeStart) {
+      let cursor = rangeStart;
+      while (cursor < rangeEnd - 0.05) {
+        const nextEnd = Math.min(cursor + chunkSeconds, rangeEnd);
+        parts.push({ start: cursor, end: nextEnd });
+        cursor = nextEnd;
+      }
+    }
+
     setLoading(true);
-    setLoadingMsg('Applying effects & preparing asset...');
+    setLoadingMsg(parts.length > 1 ? `Decoding audio for ${parts.length} parts...` : 'Applying effects & preparing asset...');
     try {
       // Start Tone.js audio context
       await Tone.start();
@@ -405,18 +425,38 @@ export default function AudioStudio() {
       const original = await audioCtx.decodeAudioData(arrayBuffer);
       audioCtx.close();
 
-      const processed = await processAudio(original, {
-        volume,
-        speed,
-        pitch,
-        trimStart: trim.start,
-        trimEnd: trim.end
-      });
-      const rawWavBuffer = audioBufferToWav((processed as any).get ? (processed as any).get() : processed);
-      const wavBlob = new Blob([rawWavBuffer], { type: 'audio/wav' });
-      await api.addToQueue(assetName.endsWith('.ogg') ? assetName : assetName + '.ogg', 'Uploaded via Studio', wavBlob);
+      if (parts.length > 1) {
+        const baseName = assetName.trim().replace(/\.ogg$/i, '');
+        for (let i = 0; i < parts.length; i++) {
+          const part = parts[i];
+          setLoadingMsg(`Processing Part ${i + 1}/${parts.length} (${formatTime(part.start)} → ${formatTime(part.end)})...`);
+          const processed = await processAudio(original, {
+            volume,
+            speed,
+            pitch,
+            trimStart: part.start,
+            trimEnd: part.end
+          });
+          const rawWavBuffer = audioBufferToWav((processed as any).get ? (processed as any).get() : processed);
+          const wavBlob = new Blob([rawWavBuffer], { type: 'audio/wav' });
+          await api.addToQueue(`${baseName} - Part ${i + 1}.ogg`, 'Uploaded via Studio (Split)', wavBlob);
+        }
+      } else {
+        const processed = await processAudio(original, {
+          volume,
+          speed,
+          pitch,
+          trimStart: trim.start,
+          trimEnd: trim.end
+        });
+        const rawWavBuffer = audioBufferToWav((processed as any).get ? (processed as any).get() : processed);
+        const wavBlob = new Blob([rawWavBuffer], { type: 'audio/wav' });
+        await api.addToQueue(assetName.endsWith('.ogg') ? assetName : assetName + '.ogg', 'Uploaded via Studio', wavBlob);
+      }
 
       setFile(null);
+      setIsLocalFile(false);
+      setSplitMode(false);
       setAssetName('');
       setYtUrl('');
       setHistory(await api.getHistory());
@@ -481,6 +521,8 @@ export default function AudioStudio() {
   const handleLoadHistory = (item: any) => {
     const blob = new Blob([item.buffer], { type: 'audio/ogg' });
     setFile(new File([blob], `${item.title}.ogg`));
+    setIsLocalFile(false);
+    setSplitMode(false);
     setAssetName(item.title);
     setYtUrl(item.ytUrl || '');
     setSaveError('');
@@ -642,7 +684,15 @@ export default function AudioStudio() {
                     <span className="text-[11px] font-bold text-cyan-400 bg-cyan-500/10 border border-cyan-500/20 px-3 py-1 rounded-full">
                       Pilih dari Komputer
                     </span>
-                    <input type="file" accept="audio/*" hidden onChange={e => e.target.files && setFile(e.target.files[0])} />
+                    <input type="file" accept="audio/*" hidden onChange={e => {
+                      if (e.target.files?.[0]) {
+                        setFile(e.target.files[0]);
+                        setIsLocalFile(true);
+                        if (!assetName) {
+                          setAssetName(e.target.files[0].name.replace(/\.[^/.]+$/, '').slice(0, 50));
+                        }
+                      }
+                    }} />
                   </div>
                 </label>
               </div>
@@ -1009,6 +1059,118 @@ export default function AudioStudio() {
                     </div>
                   </div>
 
+                  {/* Auto-Split Mode (Local File Only) */}
+                  {isLocalFile && duration > 0 && (() => {
+                    const rangeStart = Math.max(0, trim.start || 0);
+                    const rangeEnd = Math.min(duration, trim.end || duration);
+                    const totalSec = Math.max(0, rangeEnd - rangeStart);
+                    const chunkSec = Math.max(60, Math.round((splitMinutes || 1) * 60));
+                    const previewParts: { start: number; end: number; dur: number }[] = [];
+                    if (splitMode && totalSec > 0) {
+                      let c = rangeStart;
+                      while (c < rangeEnd - 0.05) {
+                        const n = Math.min(c + chunkSec, rangeEnd);
+                        previewParts.push({ start: c, end: n, dur: n - c });
+                        c = n;
+                      }
+                    }
+                    const fullParts = previewParts.filter(p => Math.abs(p.dur - chunkSec) < 1).length;
+                    const remPart = previewParts.length > 0 && Math.abs(previewParts[previewParts.length - 1].dur - chunkSec) >= 1
+                      ? previewParts[previewParts.length - 1]
+                      : null;
+
+                    return (
+                      <div className={`rounded-2xl p-5 border backdrop-blur-md transition-all space-y-4 ${splitMode ? 'bg-cyan-500/[0.05] border-cyan-500/30' : 'bg-white/[0.02] border-white/[0.06]'}`}>
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div className="space-y-0.5">
+                            <div className="text-xs font-bold text-slate-200 uppercase tracking-wider flex items-center gap-2">
+                              <Scissors size={15} className="text-cyan-400" /> Auto-Split Mode (File Lokal)
+                            </div>
+                            <p className="text-[11px] text-slate-400">
+                              Potong otomatis file panjang jadi beberapa part di Audio Library. Volume, Speed, Pitch & Auto Optimize berlaku ke semua part.
+                            </p>
+                          </div>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setSplitMode(prev => !prev)}
+                            className={`rounded-xl h-9 px-4 font-bold cursor-pointer transition-all shrink-0 ${
+                              splitMode
+                                ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-300 hover:bg-cyan-500/30'
+                                : 'bg-white/[0.03] border-white/[0.1] text-slate-300 hover:bg-white/[0.08]'
+                            }`}
+                          >
+                            {splitMode ? 'Aktif' : 'Aktifkan'}
+                          </Button>
+                        </div>
+
+                        {splitMode && (
+                          <div className="space-y-3 pt-2 border-t border-white/[0.06]">
+                            <div className="flex flex-wrap items-center gap-3">
+                              <Label htmlFor="splitMinutes" className="text-xs font-semibold text-slate-300">
+                                Potong per (menit):
+                              </Label>
+                              <Input
+                                id="splitMinutes"
+                                type="number"
+                                min={1}
+                                max={120}
+                                step={1}
+                                value={splitMinutes}
+                                onChange={(e) => {
+                                  const val = parseInt(e.target.value, 10);
+                                  setSplitMinutes(Number.isFinite(val) && val >= 1 ? Math.min(val, 120) : 1);
+                                }}
+                                className="w-24 h-8 bg-slate-950/70 border-white/[0.1] text-xs font-mono text-cyan-300 rounded-lg"
+                              />
+                              <div className="flex items-center gap-1.5">
+                                {[5, 10, 15].map(m => (
+                                  <button
+                                    key={m}
+                                    type="button"
+                                    onClick={() => setSplitMinutes(m)}
+                                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition-all ${
+                                      splitMinutes === m
+                                        ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-300'
+                                        : 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white'
+                                    }`}
+                                  >
+                                    {m}m
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            {previewParts.length > 0 && (
+                              <div className="space-y-2">
+                                <p className="text-xs text-cyan-300 font-medium">
+                                  {formatTime(totalSec)} ÷ {splitMinutes}:00 → <strong>{previewParts.length} part</strong>
+                                  {fullParts > 0 && ` (${fullParts}× ${formatTime(chunkSec)}${remPart ? ` + 1× ${formatTime(remPart.dur)}` : ''})`}
+                                </p>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {previewParts.slice(0, 12).map((p, idx) => (
+                                    <span
+                                      key={idx}
+                                      className="px-2 py-0.5 rounded-md text-[10px] font-mono bg-slate-950/60 border border-white/[0.08] text-slate-300"
+                                    >
+                                      Part {idx + 1}: {formatTime(p.start)}→{formatTime(p.end)}
+                                    </span>
+                                  ))}
+                                  {previewParts.length > 12 && (
+                                    <span className="px-2 py-0.5 rounded-md text-[10px] font-mono text-slate-400">
+                                      +{previewParts.length - 12} part lagi
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   {/* Bottom Actions */}
                   <div className="flex flex-col gap-5 pt-4 border-t border-white/[0.06]">
                     <div className={`glass-panel-elevated border rounded-2xl p-6 space-y-3.5 transition-all ${nameError ? 'border-red-500/50 bg-red-950/15' : 'border-white/[0.08] bg-white/[0.02]'}`}>
@@ -1048,7 +1210,7 @@ export default function AudioStudio() {
                       <div className="flex gap-3">
                         <Button
                           variant="ghost"
-                          onClick={() => { setFile(null); setAssetName(''); setYtUrl(''); }}
+                          onClick={() => { setFile(null); setIsLocalFile(false); setSplitMode(false); setAssetName(''); setYtUrl(''); }}
                           className="glass-panel-elevated text-slate-400 hover:text-white border-white/[0.08] hover:bg-white/[0.05] h-11 px-5 rounded-xl gap-2 flex-1 sm:flex-none cursor-pointer transition-all"
                         >
                           <X size={16} /> Discard
@@ -1058,7 +1220,7 @@ export default function AudioStudio() {
                           disabled={loading} 
                           className="bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white font-bold h-11 px-7 rounded-xl shadow-lg shadow-cyan-500/25 gap-2 flex-1 sm:flex-none cursor-pointer transition-all hover:scale-[1.02] active:scale-[0.98]"
                         >
-                          <Check size={16} /> Prepare Asset
+                          <Check size={16} /> {splitMode && isLocalFile && duration > splitMinutes * 60 ? `Prepare ${Math.ceil(Math.max(0, (trim.end || duration) - (trim.start || 0)) / Math.max(60, splitMinutes * 60))} Parts` : 'Prepare Asset'}
                         </Button>
                       </div>
                     </div>

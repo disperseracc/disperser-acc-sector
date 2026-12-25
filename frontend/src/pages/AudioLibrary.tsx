@@ -133,6 +133,7 @@ export default function AudioLibrary() {
       if (res.success && res.operation?.path) {
         addLog(`[Item:${id}] Upload successful! Operation Path: ${res.operation.path}`, 'success');
         await api.updateItem(id, { status: 'processing', operationPath: res.operation.path });
+        updateItemLocal(id, { status: 'processing', operationPath: res.operation.path });
         startPoll(id, res.operation.path);
       } else {
         throw new Error(res.error || 'Upload failed');
@@ -140,10 +141,10 @@ export default function AudioLibrary() {
     } catch (e: any) {
       addLog(`[Item:${id}] Upload failed: ${e.message}`, 'error');
       await api.updateItem(id, { status: 'error', errorMessage: e.message });
+      updateItemLocal(id, { status: 'error', errorMessage: e.message });
     }
 
     setUploadingIds(prev => { const n = new Set(prev); n.delete(id); return n; });
-    refresh(true);
   };
 
   const handleBulkUpload = async () => {
